@@ -1,0 +1,16 @@
+services:
+  - type: web
+    name: quiz-rag
+    env: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    envVars:
+      - key: GEMINI_API_KEY
+        sync: false          # Set this manually in Render dashboard
+      - key: ENVIRONMENT
+        value: production
+      - key: LOG_LEVEL
+        value: INFO
+      - key: CHROMA_PERSIST_DIR
+        value: /app/chroma_data
+    healthCheckPath: /api/v1/health
