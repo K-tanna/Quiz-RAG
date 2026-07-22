@@ -4,6 +4,10 @@ services:
     env: docker
     plan: free
     dockerfilePath: ./Dockerfile
+    disk:
+      name: chroma-data
+      mountPath: /app/chroma_data
+      sizeGB: 1
     envVars:
       - key: GEMINI_API_KEY
         sync: false          # Set this manually in Render dashboard
