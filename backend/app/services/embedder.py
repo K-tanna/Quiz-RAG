@@ -1,149 +1,162 @@
 """
 Embedding service wrapping Gemini's embedding API.
 
-Handles:
-  - Batch embedding (to stay under API limits)
-  - Exponential backoff on rate-limit / transient errors
-  - Timeout enforcement
-  - Meaningful error propagation
+Rate limit reality on free tier:
+  - gemini-embedding-001: 1500 RPM but also a per-minute TOKEN limit
+  - Large files produce many chunks → many API calls in quick succession
+  - Strategy: smaller batches + longer inter-batch sleep + rate-limit aware retry
+    that waits the full 60s window before retrying (not just exponential backoff)
 """
 
 import asyncio
+import logging
 import time
-from typing import Sequence
 
 import google.generativeai as genai
 from tenacity import (
+    before_sleep_log,
     retry,
     retry_if_exception_type,
     stop_after_attempt,
+    wait_chain,
     wait_exponential,
-    before_sleep_log,
+    wait_fixed,
 )
 
 from app.core.config import settings
 from app.core.exceptions import EmbeddingError, EmbeddingRateLimitError
 from app.core.logging import logger
 
-import logging
-
-# Gemini embedding dimensions for gemini-embedding-001
 EMBEDDING_DIMENSION = 768
-BATCH_SIZE = 100  # Gemini API limit per call
+BATCH_SIZE = 20          # Reduced from 100 — fewer tokens per request, less quota burn
+INTER_BATCH_SLEEP = 1.5  # seconds between batches — prevents burst rate limiting
+RATE_LIMIT_WAIT = 62     # seconds to wait after a 429 before retrying
 
 
 def _is_rate_limit(exc: Exception) -> bool:
     msg = str(exc).lower()
-    return "429" in msg or "quota" in msg or "rate" in msg
+    return "429" in msg or "quota" in msg or "rate limit" in msg or "resource_exhausted" in msg
 
 
 def _configure_genai() -> None:
     genai.configure(api_key=settings.GEMINI_API_KEY)
 
 
-@retry(
-    retry=retry_if_exception_type(Exception),
-    stop=stop_after_attempt(5),
-    wait=wait_exponential(multiplier=2, min=4, max=60),
-    before_sleep=before_sleep_log(logging.getLogger("embedder"), logging.WARNING),
-    reraise=True,
-)
-def _embed_batch_sync(texts: list[str]) -> list[list[float]]:
-    """Embed a single batch synchronously (called from async via executor)."""
+def _embed_batch_sync_with_retry(texts: list[str]) -> list[list[float]]:
+    """
+    Embed one batch synchronously with manual retry logic that handles
+    rate limits correctly — waits a full minute before retrying on 429.
+    """
     _configure_genai()
-    try:
-        result = genai.embed_content(
-            model=settings.GEMINI_EMBED_MODEL,
-            content=texts,
-            task_type="retrieval_document",
-        )
-        embeddings = result["embedding"]
-        # API returns single list when input is single item
-        if isinstance(embeddings[0], float):
-            embeddings = [embeddings]
-        return embeddings
-    except Exception as exc:
-        if _is_rate_limit(exc):
-            logger.warning("embedding_rate_limit_retry", error=str(exc))
-            raise  # Let tenacity retry with backoff before giving up
-        logger.error("embedding_error", error=str(exc))
-        raise EmbeddingError(
-            message="Embedding API failed.",
-            detail=str(exc),
-        ) from exc
+    max_attempts = 4
+
+    for attempt in range(1, max_attempts + 1):
+        try:
+            result = genai.embed_content(
+                model=settings.GEMINI_EMBED_MODEL,
+                content=texts,
+                task_type="retrieval_document",
+            )
+            embeddings = result["embedding"]
+            # Single-item input returns a flat list, not list-of-lists
+            if embeddings and isinstance(embeddings[0], float):
+                embeddings = [embeddings]
+            return embeddings
+
+        except Exception as exc:
+            if _is_rate_limit(exc):
+                if attempt < max_attempts:
+                    wait = RATE_LIMIT_WAIT * attempt  # 62s, 124s, 186s
+                    logger.warning(
+                        "embedding_rate_limit_waiting",
+                        attempt=attempt,
+                        wait_seconds=wait,
+                        batch_size=len(texts),
+                    )
+                    time.sleep(wait)
+                    continue
+                # Exhausted retries
+                raise EmbeddingRateLimitError() from exc
+            else:
+                logger.error("embedding_error", attempt=attempt, error=str(exc))
+                raise EmbeddingError(
+                    message="Embedding API failed.",
+                    detail=str(exc),
+                ) from exc
+
+    raise EmbeddingError(message="Embedding failed after all retries.", detail=None)
 
 
 async def embed_texts(texts: list[str]) -> list[list[float]]:
     """
-    Embed a list of texts, processing in batches.
-    Returns list of embedding vectors in the same order as input.
+    Embed a list of texts in small batches with inter-batch sleep.
+    Handles rate limits gracefully — waits and retries instead of crashing.
     """
     if not texts:
         return []
 
-    # Filter empty strings — return zero vector as placeholder (won't be stored)
-    if any(not t.strip() for t in texts):
-        texts = [t for t in texts if t.strip()]
+    # Remove empty strings
+    texts = [t for t in texts if t.strip()]
+    if not texts:
+        return []
 
     all_embeddings: list[list[float]] = []
     loop = asyncio.get_event_loop()
+    total_batches = (len(texts) + BATCH_SIZE - 1) // BATCH_SIZE
 
-    for i in range(0, len(texts), BATCH_SIZE):
+    for batch_num, i in enumerate(range(0, len(texts), BATCH_SIZE), start=1):
         batch = texts[i : i + BATCH_SIZE]
         t0 = time.perf_counter()
-        try:
-            embeddings = await loop.run_in_executor(None, _embed_batch_sync, batch)
-        except Exception as exc:
-            if _is_rate_limit(exc):
-                raise EmbeddingRateLimitError() from exc
-            raise exc
 
-        elapsed = (time.perf_counter() - t0) * 1000
         logger.info(
-            "batch_embedded",
+            "embedding_batch",
+            batch=f"{batch_num}/{total_batches}",
             batch_size=len(batch),
-            elapsed_ms=round(elapsed),
+            total_texts=len(texts),
         )
+
+        embeddings = await loop.run_in_executor(
+            None, _embed_batch_sync_with_retry, batch
+        )
+
+        elapsed = round((time.perf_counter() - t0) * 1000)
+        logger.info("batch_embedded", batch=f"{batch_num}/{total_batches}", elapsed_ms=elapsed)
         all_embeddings.extend(embeddings)
 
-        # Small sleep between batches to stay polite to the API
+        # Sleep between batches to avoid bursting the rate limit
         if i + BATCH_SIZE < len(texts):
-            await asyncio.sleep(1.0)
+            await asyncio.sleep(INTER_BATCH_SLEEP)
 
     return all_embeddings
 
 
 async def embed_query(text: str) -> list[float]:
     """
-    Embed a single query string with retrieval_query task type
-    (different from document embedding — important for recall quality).
+    Embed a single query string for retrieval.
+    Uses retrieval_query task type (different from retrieval_document).
     """
     _configure_genai()
     loop = asyncio.get_event_loop()
+    max_attempts = 4
 
-    @retry(
-        retry=retry_if_exception_type(Exception),
-        stop=stop_after_attempt(5),
-        wait=wait_exponential(multiplier=2, min=3, max=45),
-        reraise=True,
-    )
-    def _embed_query_sync(t: str) -> list[float]:
-        try:
-            result = genai.embed_content(
-                model=settings.GEMINI_EMBED_MODEL,
-                content=t,
-                task_type="retrieval_query",
-            )
-            return result["embedding"]
-        except Exception as exc:
-            if _is_rate_limit(exc):
-                logger.warning("query_embedding_rate_limit_retry", error=str(exc))
-                raise
-            raise EmbeddingError(message="Query embedding failed.", detail=str(exc)) from exc
+    def _embed_sync(t: str) -> list[float]:
+        for attempt in range(1, max_attempts + 1):
+            try:
+                result = genai.embed_content(
+                    model=settings.GEMINI_EMBED_MODEL,
+                    content=t,
+                    task_type="retrieval_query",
+                )
+                return result["embedding"]
+            except Exception as exc:
+                if _is_rate_limit(exc):
+                    if attempt < max_attempts:
+                        wait = RATE_LIMIT_WAIT * attempt
+                        logger.warning("query_rate_limit_waiting", attempt=attempt, wait_seconds=wait)
+                        time.sleep(wait)
+                        continue
+                    raise EmbeddingRateLimitError() from exc
+                raise EmbeddingError(message="Query embedding failed.", detail=str(exc)) from exc
+        raise EmbeddingError(message="Query embedding failed after all retries.", detail=None)
 
-    try:
-        return await loop.run_in_executor(None, _embed_query_sync, text)
-    except Exception as exc:
-        if _is_rate_limit(exc):
-            raise EmbeddingRateLimitError() from exc
-        raise exc
+    return await loop.run_in_executor(None, _embed_sync, text)

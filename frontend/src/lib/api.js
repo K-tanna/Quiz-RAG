@@ -29,15 +29,12 @@ export const api = {
       body: JSON.stringify({ lessonId, content }),
     }),
 
-  ingestFile: async (file, lessonId) => {
+  ingestFile: async (lessonId, file) => {
     const formData = new FormData();
+    formData.append("lessonId", lessonId);
     formData.append("file", file);
-    if (lessonId) formData.append("lessonId", lessonId);
-
-    const res = await fetch(`${BASE}/ingest/file`, {
-      method: "POST",
-      body: formData,
-    });
+    const url = `${BASE}/ingest/file`;
+    const res = await fetch(url, { method: "POST", body: formData });
     const data = await res.json().catch(() => ({ error: "Invalid server response" }));
     if (!res.ok) {
       const err = new Error(data.error || `HTTP ${res.status}`);
